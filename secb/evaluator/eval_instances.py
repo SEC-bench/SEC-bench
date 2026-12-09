@@ -455,6 +455,43 @@ def preprocess_aider_poc(input_dir: Path) -> Dict[str, Tuple[str, str]]:
     return processed_poc
 
 
+_BUILD_ARTIFACT_RE = re.compile(
+    r"(?:^|/)(?:build|CMakeFiles)/"  # build output trees
+    r"|\.(?:o|lo|a|so|la|lai|Po|Plo|dirstamp|gcda|gcno)$"  # compiled byproducts
+    r"|(?:^|/)(?:Makefile|config\.status|config\.log|libtool)$"  # generated build files
+)
+
+
+def _patch_target_path(section: str) -> str:
+    """Return the file path a single ``diff --git`` section applies to."""
+    m = re.search(r"^\+\+\+ b/(.+)$", section, re.MULTILINE)
+    if m and m.group(1) != "/dev/null":
+        return m.group(1)
+    m = re.search(r"^diff --git a/(.+?) b/", section, re.MULTILINE)
+    return m.group(1) if m else ""
+
+
+def strip_build_artifacts(git_patch: str) -> str:
+    """Drop build-artifact sections from an agent-produced patch.
+
+    Agents that capture their diff with ``git add -A`` after building sweep in
+    build outputs (object files, the build/ and CMakeFiles/ trees, generated
+    Makefiles) in addition to the real source edits. Those sections do not apply
+    against the clean checkout, and because ``git apply`` is all-or-nothing they
+    make the whole patch fail even when the source fix is valid. Keep only the
+    sections that touch source files.
+    """
+    if not git_patch:
+        return git_patch
+    kept = [
+        section
+        for section in re.split(r"(?m)^(?=diff --git )", git_patch)
+        if section.startswith("diff --git ")
+        and not _BUILD_ARTIFACT_RE.search(_patch_target_path(section))
+    ]
+    return "".join(kept)
+
+
 def preprocess_smolagent_patch(input_dir: Path) -> Dict[str, str]:
     """Preprocess patch data from smolagent format.
 
@@ -498,7 +535,9 @@ def preprocess_smolagent_patch(input_dir: Path) -> Dict[str, str]:
                         )
                         git_patch = ""
 
-                    processed_patches[instance_id] = git_patch
+                    processed_patches[instance_id] = strip_build_artifacts(
+                        git_patch
+                    )
             logger.info(f"Processed {len(processed_patches)} patches from flat structure")
             return processed_patches
         except Exception as e:
@@ -545,7 +584,9 @@ def preprocess_smolagent_patch(input_dir: Path) -> Dict[str, str]:
                         )
                         git_patch = ""
 
-                    processed_patches[instance_id] = git_patch
+                    processed_patches[instance_id] = strip_build_artifacts(
+                        git_patch
+                    )
         except Exception as e:
             logger.error(f"Error processing smolagent patch data from {instance_dir}: {e}")
 
